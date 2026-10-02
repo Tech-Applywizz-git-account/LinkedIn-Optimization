@@ -64,15 +64,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_azure_token_usage_li_email_task_date
 ON public.azure_token_usage (email, product, task_type, task_date) 
 WHERE product = 'linkedin_optimization';
 
--- 6. Request Idempotency tracking table
-CREATE TABLE IF NOT EXISTS public.azure_token_usage_requests (
-    azure_request_id text PRIMARY KEY,
-    created_at timestamptz NOT NULL DEFAULT timezone('utc', now())
-);
-
 -- 7. Enable RLS
 ALTER TABLE public.azure_token_usage ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.azure_token_usage_requests ENABLE ROW LEVEL SECURITY;
 
 -- 8. Atomic UPSERT Stored Procedure for token usage
 CREATE OR REPLACE FUNCTION public.record_azure_token_usage(
@@ -92,25 +85,12 @@ CREATE OR REPLACE FUNCTION public.record_azure_token_usage(
     p_task_date date DEFAULT current_date
 ) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, auth AS $$
 DECLARE
-    v_inserted_request_id text;
     v_input integer := greatest(coalesce(p_input_tokens, 0), 0);
     v_output integer := greatest(coalesce(p_output_tokens, 0), 0);
     v_completion integer := greatest(coalesce(p_completion_tokens, 0), 0);
     v_email text := lower(trim(coalesce(p_email, '')));
     v_product text := lower(trim(coalesce(p_product, '')));
 BEGIN
-    -- Idempotency check: if request ID provided, prevent double processing
-    IF p_azure_request_id IS NOT NULL AND length(trim(p_azure_request_id)) > 0 THEN
-        INSERT INTO public.azure_token_usage_requests (azure_request_id) 
-        VALUES (trim(p_azure_request_id))
-        ON CONFLICT (azure_request_id) DO NOTHING 
-        RETURNING azure_request_id INTO v_inserted_request_id;
-        
-        IF v_inserted_request_id IS NULL THEN 
-            RETURN; -- Duplicate request ignored safely
-        END IF;
-    END IF;
-
     -- LinkedIn Optimization branch (user_id = NULL, aggregation key: email + product + task_type + task_date)
     IF v_product = 'linkedin_optimization' OR p_user_id IS NULL THEN
         INSERT INTO public.azure_token_usage (
