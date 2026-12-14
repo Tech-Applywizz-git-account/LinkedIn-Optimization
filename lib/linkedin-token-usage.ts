@@ -79,9 +79,11 @@ export async function recordLinkedInTokenUsage(input: AzureTokenUsageInput) {
     const client = getAdminClient();
     if (!client) return;
 
-    // All NEW LinkedIn token usage records are stored in public.azure_token_usage
-    // with user_id = NULL, product = 'linkedin_optimization', and normalized email.
-    const { error } = await client.rpc("record_azure_token_usage", {
+    const functionName = /^claude-/i.test(input.model)
+      ? "record_claude_token_usage"
+      : "record_azure_token_usage";
+
+    const { error } = await client.rpc(functionName, {
       p_user_id: null,
       p_email: context.email,
       p_product: "linkedin_optimization",
