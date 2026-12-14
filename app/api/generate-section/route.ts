@@ -529,7 +529,6 @@
 //    via instruction-only, resume sanitization, company canonicalization, and strict plain-text outputs.
 
 import { NextResponse } from "next/server";
-import { AzureOpenAI } from "openai";
 import {
   pickBySection,
   pickAuto,
@@ -539,19 +538,10 @@ import {
 import type { LLMModel } from "@/lib/modelPicker";
 import { sanitizeLLMText } from "@/lib/sanitize";
 import { recordLinkedInTokenUsage } from "@/lib/linkedin-token-usage";
+import { createClaudeMessage, extractClaudeText } from "@/lib/claude";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-
-// ---------- OpenAI client ----------
-// Provide fallback dummy values so the Next.js build doesn't crash during static data collection
-// when environment variables are not present.
-const openai = new AzureOpenAI({
-  endpoint: process.env.AZURE_OPENAI_ENDPOINT || "https://dummy.openai.azure.com/",
-  apiKey: process.env.AZURE_OPENAI_API_KEY || "dummy-key",
-  apiVersion: process.env.AZURE_OPENAI_API_VERSION || "2024-02-15-preview",
-  deployment: process.env.AZURE_OPENAI_DEPLOYMENT || "dummy-deployment",
-});
 
 // ---------- System prompt ----------
 const SYSTEM_PROMPT =
@@ -796,11 +786,11 @@ Instructions:
 You work for ApplyWizz, a company that optimizes LinkedIn profiles to rank in the top 1% of recruiter searches.
 
 Task:
-From the [Target_Role], [Resume_Text], and [Job_Description_Text], create an "ABOUT" section for a LinkedIn profile that:
+Using ONLY [Resume_Text], create an "ABOUT" section for a LinkedIn profile that:
 - Is written in 3 short paragraphs:
   1. Intro: Years of experience, specialization, and core value proposition.
-  2. Body: Role-relevant skills and measurable achievements (quantified results) from [Resume_Text] and [Job_Description_Text].
-  3. Closing: Career vision, leadership/innovation focus, and role alignment.
+  2. Body: Skills, domains, responsibilities, and measurable achievements from the resume.
+  3. Closing: Career direction and professional value based only on the resume.
 - Reads like a narrative, not a bullet list.
 - Is corporate, formal, keyword-rich, and recruiter-friendly.
 - Avoids casual phrases and personal anecdotes unrelated to the role.
@@ -816,7 +806,9 @@ Logic:
 CRITICAL INSTRUCTIONS:
 - STRICTLY FORBIDDEN: Do NOT include any personal names (including the candidate's own name, managers, colleagues, clients, or references) from the resume in any generated text.
 - Do NOT repeat the exact sentences or copy the phrasing from the resume [Resume_Text]. Rephrase all accomplishments, education, and experiences to be completely different from the source text, presenting them with elevated vocabulary and smooth transitions.
-- Do not fabricate or invent achievements or credentials. Use ONLY facts/information from the resume [Resume_Text].
+- Do not fabricate or invent achievements, credentials, skills, years, employers, tools, or career goals. Use ONLY facts explicitly stated in [Resume_Text].
+- Do not use [Target_Role], [Job_Description_Text], or inferred job requirements to add content.
+- Return ONLY the three paragraphs. Do not output the word "ABOUT", headings, bullets, labels, or explanations.
 
 Example Output (DO NOT copy the content below, use it as a reference for formatting and narrative style only):
 ABOUT
@@ -991,17 +983,17 @@ Logic:
 
     case "skills":
       return `Task:
-Suggest exactly 20 skills that are relevant to the job role "[Target_Role]" and a list of software/tools that are relevant to "[Target_Role]".
+Generate the LinkedIn Skills section using every skill and tool present in [Resume_Text].
 
-Act as a LinkedIn SEO expert.
-CRITICAL INSTRUCTION: Do NOT copy the list of skills directly from the resume [Resume_Text]. Instead, analyze the candidate's background and suggest the most strategic, recruiter-friendly professional keywords and skills in advanced English.
+CRITICAL SOURCE RULE: [Resume_Text] is the only source of skills. Do not invent, infer, or add role-based skills that are not present in the resume.
 
 ### Constraints:
-- Draw from the candidate's background in [Resume_Text] as the baseline, selecting and suggesting skills/tools relevant to "[Target_Role]".
-- Group the response into two clear sections:
-  1. A list of 20 relevant skills (comma-separated).
-  2. A list of relevant software and tools (comma-separated).
-- Format: Plain text only, no markdown formatting.`;
+- Extract all skills, technologies, tools, platforms, frameworks, methodologies, and domain competencies explicitly listed anywhere in [Resume_Text].
+- Preserve the original skill names and include all of them; do not limit the response to 20 items.
+- Canonicalize only obvious duplicates or spelling variants. Do not remove unique skills.
+- Return ONLY one line beginning with "Skills: ".
+- Separate every skill with a comma.
+- Do NOT output target-role analysis, explanations, headings, numbered sections, markdown, bullets, or recommendations not supported by the resume.`;
 
     case "certifications":
       return `Task:
@@ -1246,6 +1238,7 @@ ${roleContext?.raw || "(none)"}
 
   const resumeTextSanitized = sanitizeResume(resumeText || "");
   const jd = jobDescription || "";
+  const effectiveTargetRole = targetRole.trim() || "the candidate's most suitable professional role inferred from the resume";
 
   // >>> NEW: compute exact YoE from resume (literal or computed from month+year ranges)
   const exactYearsFromResume = extractExactYearsFromResume(resumeTextSanitized) || "";
@@ -1255,7 +1248,7 @@ ${roleContext?.raw || "(none)"}
 [Resume_Text]: ${resumeTextSanitized || "(empty)"}
 
 ### OPTIMIZATION TARGETS
-[Target_Role]: ${targetRole || "(empty)"}
+[Target_Role]: ${effectiveTargetRole}
 [Job_Description_Text]: ${jd || "(empty)"}
 [Industry]: ${industry || "(empty)"}
 [Keywords]: ${Array.isArray(keywords) && keywords.length ? keywords.join(", ") : "(none)"}
@@ -1298,43 +1291,15 @@ function safeExtractJSON(text: string): any | null {
   return null;
 }
 
-/* -------------------------- Responses API helpers + fallbacks -------------------------- */
-
-function extractOutputText(res: any): string {
-  if (typeof res?.output_text === "string") {
-    return res.output_text.trim();
-  }
-  const outputs = Array.isArray(res?.output) ? res.output : [];
-  const pieces: string[] = [];
-  for (const o of outputs) {
-    const content = Array.isArray(o?.content) ? o.content : [];
-    for (const c of content) {
-      if (typeof c?.text === "string") pieces.push(c.text);
-      else if (typeof c === "string") pieces.push(c);
-    }
-  }
-  const stitched = pieces.join("").trim();
-  if (stitched) return stitched;
-  if (typeof res?.content === "string") return res.content.trim();
-  if (typeof res?.text === "string") return res.text.trim();
-  return "";
-}
-
 function safeTextModel(m: string | undefined): string {
-  const fallback = "gpt-4o-mini";
-  if (!m) return fallback;
-  const bad =
-    /embed|realtime|whisper|tts|audio|vision|image|speech|moderation/i.test(m);
-  return bad ? fallback : m;
+  if (m === "claude-sonnet-4-5-20250929") return "claude-sonnet-4-6";
+  const configured = process.env.ANTHROPIC_MODEL;
+  if (configured === "claude-sonnet-4-5-20250929") return "claude-sonnet-4-6";
+  return m && /^claude-/i.test(m) ? m : (configured || "claude-sonnet-4-6");
 }
 
 function taskTypeForSection(section: string): string {
   const map: Record<string, string> = {
-    headline: "linkedin_headline_generation", about: "linkedin_about_generation",
-    experience: "linkedin_experience_optimization", internship: "linkedin_internship_optimization",
-    experience_buttons: "linkedin_experience_company_selection", internship_buttons: "linkedin_internship_company_selection",
-    projects: "linkedin_projects_optimization", education: "linkedin_education_optimization",
-    skills: "linkedin_skills_optimization", certifications: "linkedin_certifications_optimization",
     headline: "linkedin_headline_generation",
     about: "linkedin_about_generation",
     experience: "linkedin_experience_optimization",
@@ -1353,168 +1318,47 @@ function taskTypeForSection(section: string): string {
 
 async function trackResponse(taskType: string, model: string, response: any, startedAt: number) {
   const usage = response?.usage;
-  const inputTokens = Number(usage?.input_tokens ?? usage?.prompt_tokens ?? 0);
-  const outputTokens = Number(usage?.output_tokens ?? usage?.completion_tokens ?? 0);
+  const inputTokens = Number(usage?.input_tokens ?? 0);
+  const outputTokens = Number(usage?.output_tokens ?? 0);
   const completionTokens = Number(usage?.total_tokens ?? inputTokens + outputTokens);
-  await recordLinkedInTokenUsage({ taskType, model, deploymentName: process.env.AZURE_OPENAI_DEPLOYMENT, azureRequestId: response?._request_id ?? null, inputTokens, outputTokens, completionTokens, responseTimeMs: Date.now() - startedAt });
+  await recordLinkedInTokenUsage({ taskType, model, deploymentName: model, azureRequestId: response?.id ?? null, inputTokens, outputTokens, completionTokens, responseTimeMs: Date.now() - startedAt });
 }
 
-async function fallbackChatPlain(
-  model: string,
-  userPrompt: string,
-  taskType: string,
-): Promise<{ text: string; usage?: { prompt_tokens: number; completion_tokens: number } }> {
-  const startedAt = Date.now();
-  const resp = await openai.chat.completions.create({
-    model,
-    messages: [
-      { role: "system", content: SYSTEM_PROMPT },
-      { role: "user", content: userPrompt },
-    ],
-  });
-  await trackResponse(taskType, model, resp, startedAt);
-  const text =
-    resp?.choices?.[0]?.message?.content?.trim?.() ??
-    resp?.choices?.[0]?.message?.content ??
-    "";
-  const usage = resp?.usage
-    ? {
-      prompt_tokens: resp.usage.prompt_tokens ?? 0,
-      completion_tokens: resp.usage.completion_tokens ?? 0,
-    }
-    : undefined;
-  return { text, usage };
-}
-
-async function callOpenAIPlain(
+async function callClaudePlain(
   model: LLMModel,
   userPrompt: string,
   maxTokens: number,
   taskType: string,
 ): Promise<{ text: string; usage?: { prompt_tokens: number; completion_tokens: number } }> {
   const chosen = safeTextModel(String(model));
-  try {
-    const startedAt = Date.now();
-    const res = await openai.responses.create({
-      model: chosen,
-      instructions: SYSTEM_PROMPT,
-      input: userPrompt,
-      max_output_tokens: maxTokens,
-    });
-    const text = extractOutputText(res);
-    await trackResponse(taskType, chosen, res, startedAt);
-    const usage = res?.usage
-      ? {
-        prompt_tokens:
-          (res.usage as any).input_tokens ??
-          (res.usage as any).prompt_tokens ??
-          0,
-        completion_tokens:
-          (res.usage as any).output_tokens ??
-          (res.usage as any).completion_tokens ??
-          0,
-      }
-      : undefined;
-
-    if (!text?.trim()) {
-      const fb = await fallbackChatPlain(chosen, userPrompt, taskType);
-      return { text: fb.text, usage: fb.usage };
-    }
-    return { text, usage };
-  } catch {
-    const fb = await fallbackChatPlain(chosen, userPrompt, taskType);
-    return { text: fb.text, usage: fb.usage };
-  }
+  const startedAt = Date.now();
+  const res = await createClaudeMessage({ model: chosen, system: SYSTEM_PROMPT, prompt: userPrompt, maxTokens });
+  const text = extractClaudeText(res);
+  await trackResponse(taskType, chosen, res, startedAt);
+  return { text, usage: res.usage ? { prompt_tokens: res.usage.input_tokens, completion_tokens: res.usage.output_tokens } : undefined };
 }
 
-async function callOpenAIJSON(
+async function callClaudeJSON(
   model: LLMModel,
   userPrompt: string,
   maxTokens: number,
   taskType: string,
 ): Promise<{ jsonText: string; usage?: { prompt_tokens: number; completion_tokens: number } }> {
   const chosen = safeTextModel(String(model));
-  try {
-    const startedAt = Date.now();
-    const res = await openai.responses.create({
-      model: chosen,
-      instructions: SYSTEM_PROMPT,
-      input: userPrompt + "\n\nReturn ONLY valid JSON.",
-      max_output_tokens: maxTokens,
-    });
-    const jsonText = extractOutputText(res);
-    await trackResponse(taskType, chosen, res, startedAt);
-    const usage = res?.usage
-      ? {
-        prompt_tokens:
-          (res.usage as any).input_tokens ??
-          (res.usage as any).prompt_tokens ??
-          0,
-        completion_tokens:
-          (res.usage as any).output_tokens ??
-          (res.usage as any).completion_tokens ??
-          0,
-      }
-      : undefined;
-
-    if (!jsonText?.trim()) {
-      const fbStartedAt = Date.now();
-      const fb = await openai.chat.completions.create({
-        model: chosen,
-        messages: [
-          { role: "system", content: SYSTEM_PROMPT },
-          { role: "user", content: userPrompt + "\n\nReturn ONLY valid JSON." },
-        ],
-      });
-      await trackResponse(taskType, chosen, fb, fbStartedAt);
-      const t =
-        fb?.choices?.[0]?.message?.content?.trim?.() ??
-        fb?.choices?.[0]?.message?.content ??
-        "";
-      return {
-        jsonText: t,
-        usage: fb?.usage
-          ? {
-            prompt_tokens: fb.usage.prompt_tokens ?? 0,
-            completion_tokens: fb.usage.completion_tokens ?? 0,
-          }
-          : undefined,
-      };
-    }
-    return { jsonText, usage };
-  } catch {
-      const fbStartedAt = Date.now();
-    const fb = await openai.chat.completions.create({
-      model: chosen,
-      messages: [
-        { role: "system", content: SYSTEM_PROMPT },
-        { role: "user", content: userPrompt + "\n\nReturn ONLY valid JSON." },
-      ],
-    });
-    await trackResponse(taskType, chosen, fb, fbStartedAt);
-    const t =
-      fb?.choices?.[0]?.message?.content?.trim?.() ??
-      fb?.choices?.[0]?.message?.content ??
-      "";
-    return {
-      jsonText: t,
-      usage: fb?.usage
-        ? {
-          prompt_tokens: fb.usage.prompt_tokens ?? 0,
-          completion_tokens: fb.usage.completion_tokens ?? 0,
-        }
-        : undefined,
-    };
-  }
+  const startedAt = Date.now();
+  const res = await createClaudeMessage({ model: chosen, system: SYSTEM_PROMPT, prompt: userPrompt + "\n\nReturn ONLY valid JSON.", maxTokens });
+  const jsonText = extractClaudeText(res);
+  await trackResponse(taskType, chosen, res, startedAt);
+  return { jsonText, usage: res.usage ? { prompt_tokens: res.usage.input_tokens, completion_tokens: res.usage.output_tokens } : undefined };
 }
 
 /* -------------------------- POST handler -------------------------- */
 
 export async function POST(req: Request) {
   try {
-    if (!process.env.AZURE_OPENAI_API_KEY) {
+    if (!process.env.ANTHROPIC_API_KEY && !process.env["Api key"]) {
       return NextResponse.json(
-        { error: "Missing AZURE_OPENAI_API_KEY", detail: "Set AZURE_OPENAI_API_KEY in your environment." },
+        { error: "Missing ANTHROPIC_API_KEY", detail: "Set ANTHROPIC_API_KEY in your environment." },
         { status: 500 }
       );
     }
@@ -1600,7 +1444,7 @@ export async function POST(req: Request) {
     const costPreview = estimateCostINR(model, inputTokensPreview, maxTokens);
 
     if (isButtons) {
-      const { jsonText, usage } = await callOpenAIJSON(
+      const { jsonText, usage } = await callClaudeJSON(
         model,
         userPrompt,
         maxTokens,
@@ -1629,8 +1473,17 @@ export async function POST(req: Request) {
     }
 
     // Plain text sections
-    const { text, usage } = await callOpenAIPlain(model, userPrompt, maxTokens, taskType);
+    const { text, usage } = await callClaudePlain(model, userPrompt, maxTokens, taskType);
     const cleaned = sanitizeLLMText(text || "");
+
+    // Claude may return a clarification/refusal when role context is empty. Do
+    // not let that conversational text pass through as a valid Skills result.
+    if (
+      section === "skills" &&
+      /need to flag a critical issue|please share the target role|cannot accurately suggest|information is missing|provide the target role/i.test(cleaned)
+    ) {
+      throw new Error("Skills generation returned a clarification instead of skills. Please enter a target role and regenerate.");
+    }
 
     // Post-process specific sections to enforce client requirements (avoid numeric years in headline,
     // keep only compact heading for education, normalize skills lists).
@@ -1653,6 +1506,10 @@ export async function POST(req: Request) {
         // Collapse repeated separators and trim
         out = out.replace(/\s*\|\s*/g, " | ").replace(/\s{2,}/g, " ").trim();
         return out;
+      }
+
+      if (sectionName === "about") {
+        return content.replace(/^\s*about\s*:?\s*/i, "").trim();
       }
 
       if (sectionName === "education") {
@@ -1681,38 +1538,35 @@ export async function POST(req: Request) {
       }
 
       if (sectionName === "skills") {
-        const rawText = content.replace(/\r?\n/g, "\n").trim();
-        const lines = rawText.split("\n").map((l) => l.trim()).filter(Boolean);
-        const toolLineIndex = lines.findIndex((l) => /^(software\s*&\s*tools|software tools|tools):/i.test(l));
+        let normalized = content.replace(/\r?\n/g, " ").replace(/\s{2,}/g, " ").trim();
 
-        let skillText = "";
-        let toolText = "";
-
-        if (toolLineIndex >= 0) {
-          toolText = lines[toolLineIndex].replace(/^(software\s*&\s*tools|software tools|tools):\s*/i, "").trim();
-          skillText = lines.filter((_, idx) => idx !== toolLineIndex).join(" ").trim();
-        } else {
-          const combined = lines.join(" ").trim();
-          const splitMatch = combined.match(/^(.*?)(?:\s+(software\s*&\s*tools|software tools|tools):\s*)(.*)$/i);
-          if (splitMatch) {
-            skillText = splitMatch[1].trim();
-            toolText = splitMatch[3].trim();
-          } else {
-            skillText = combined;
+        // Remove Claude's optional explanatory preamble and section labels.
+        const sectionOne = normalized.search(/section\s*1\s*:/i);
+        if (sectionOne >= 0) normalized = normalized.slice(sectionOne + normalized.slice(sectionOne).indexOf(":") + 1).trim();
+        const sectionTwo = normalized.search(/section\s*2\s*:/i);
+        let skillsPart = sectionTwo >= 0 ? normalized.slice(0, sectionTwo) : normalized;
+        let toolsPart = sectionTwo >= 0 ? normalized.slice(sectionTwo).replace(/^section\s*2\s*:\s*(relevant\s*)?(software\s*&\s*tools|software\s*and\s*tools)?\s*/i, "") : "";
+        if (sectionTwo < 0) {
+          const inlineTools = skillsPart.search(/\bsoftware\s*(?:&|and)\s*tools\s*:/i);
+          if (inlineTools >= 0) {
+            toolsPart = skillsPart.slice(inlineTools).replace(/^software\s*(?:&|and)\s*tools\s*:\s*/i, "").trim();
+            skillsPart = skillsPart.slice(0, inlineTools).trim();
           }
         }
 
-        skillText = skillText.replace(/^skills:\s*/i, "");
-        if (skillText) {
-          skillText = `Skills: ${skillText}`;
-        }
+        skillsPart = skillsPart
+          .replace(/^skills\s*:\s*/i, "")
+          .replace(/^(twenty|20)\s+relevant\s+skills\s*/i, "")
+          .replace(/^(professional\s+)?skills\s*:\s*/i, "")
+          .replace(/[.\-]+\s*$/g, "")
+          .trim();
+        toolsPart = toolsPart
+          .replace(/^(software\s*&\s*tools|software\s+and\s+tools|tools)\s*:\s*/i, "")
+          .replace(/[.\-]+\s*$/g, "")
+          .trim();
 
-        if (toolText) {
-          const toolLine = `Software & Tools: ${toolText.replace(/^(software\s*&\s*tools|software tools|tools):\s*/i, "").trim()}`;
-          return `${skillText}\n\n${toolLine}`.trim();
-        }
-
-        return skillText.trim();
+        const combined = [skillsPart, toolsPart].filter(Boolean).join(", ");
+        return combined ? `Skills: ${combined}` : "";
       }
 
       return content;
